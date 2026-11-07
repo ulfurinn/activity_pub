@@ -1,4 +1,12 @@
 defmodule ActivityPub.Test.Helpers do
+  # Bonfire's own modules, called only when running inside Bonfire
+  @compile {:no_warn_undefined,
+            [
+              Bonfire.Social.Graph.Follows,
+              Bonfire.Boundaries.Blocks,
+              Bonfire.Federate.ActivityPub.AdapterUtils
+            ]}
+
   alias ActivityPub.Config
   alias ActivityPub.Utils
   alias ActivityPub.Object

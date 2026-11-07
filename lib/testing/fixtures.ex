@@ -3,7 +3,6 @@ defmodule ActivityPub.Fixtures do
   use Arrows
 
   # alias ActivityPub.Utils
-  require Phoenix.ConnTest
 
   @mod_path __DIR__
   def file(path), do: File.read!(@mod_path <> "/../../test/" <> path)
