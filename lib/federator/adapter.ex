@@ -129,9 +129,15 @@ defmodule ActivityPub.Federator.Adapter do
   def handle_activity(activity, opts \\ []) do
     adapter = adapter()
 
-    if Code.ensure_loaded?(adapter) and function_exported?(adapter, :handle_activity, 2),
+    if(Code.ensure_loaded?(adapter) and function_exported?(adapter, :handle_activity, 2),
       do: adapter.handle_activity(activity, opts),
       else: adapter.handle_activity(activity)
+    )
+    # the callback may answer a bare `:ok`, which callers take as handled with nothing of the adapter's own to show for it
+    |> case do
+      :ok -> {:ok, nil}
+      other -> other
+    end
   end
 
   @doc """
@@ -667,5 +673,6 @@ defmodule ActivityPub.Federator.Adapter do
                       handle_remote_collection: 2,
                       items_listed?: 3,
                       adapter_handles?: 1,
-                      require_signed_fetch?: 0
+                      require_signed_fetch?: 0,
+                      activity_exists?: 3
 end
