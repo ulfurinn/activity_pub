@@ -89,6 +89,15 @@ defmodule ActivityPub.LocalActor do
     {:ok, repo().get!(__MODULE__, id)}
   end
 
+  @doc "Replaces `old_keys` with `keys` only if they are still the actor's keys, in one statement; returns the row with the keys then stored."
+  def replace_keys(%__MODULE__{id: id}, keys, old_keys)
+      when is_binary(keys) and is_binary(old_keys) do
+    from(actor in __MODULE__, where: actor.id == ^id and actor.keys == ^old_keys)
+    |> repo().update_all(set: [keys: keys])
+
+    {:ok, repo().get!(__MODULE__, id)}
+  end
+
   @doc "Records `follower_id` (a pointer id) as a follower of `followee`."
   def add_follower(%__MODULE__{} = followee, follower_id) when is_binary(follower_id) do
     __MODULE__.update(followee, %{followers: Enum.uniq([follower_id | followee.followers])})

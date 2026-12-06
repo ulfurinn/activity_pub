@@ -102,8 +102,18 @@ defmodule ActivityPub.TestAdapter do
     end
   end
 
+  # more keys for an actor that has some: saved only if the stored keys are still the ones they were made from
+  def update_local_actor(actor, %{keys: keys, expect_stored_keys: old_keys}) do
+    with %LocalActor{} = row <- local_row(actor),
+         {:ok, row} <- LocalActor.replace_keys(row, keys, old_keys) do
+      ok_actor(row)
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
   def update_local_actor(actor, params) do
-    params = Map.delete(params, :keep_stored_keys)
+    params = Map.drop(params, [:keep_stored_keys, :expect_stored_keys])
 
     params =
       case params do
