@@ -1659,8 +1659,8 @@ defmodule ActivityPub.Fixtures do
     if String.starts_with?(url, base_url) do
       # TODO: use headers?
       with %{resp_body: resp_body, status: status} <-
-             Phoenix.ConnTest.dispatch(
-               Phoenix.ConnTest.build_conn(),
+             Phoenix.ConnTest.build_conn()
+             |> Phoenix.ConnTest.dispatch(
                ActivityPub.Test.Helpers.endpoint(),
                :get,
                String.trim(url, base_url)

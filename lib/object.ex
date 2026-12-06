@@ -146,12 +146,13 @@ defmodule ActivityPub.Object do
     get(uuid: id)
   end
 
-  defp get(uuid: id) when is_binary(id), do: one(query(id: id)) |> Arrows.ok_or(:not_found)
+  defp get(uuid: id) when is_binary(id),
+    do: one(query(id: id)) |> Arrows.ok(default_error: :not_found)
 
   defp get(pointer: id) when is_binary(id) do
     # TODO: support prefixed UUIDs?
     if Utils.is_ulid?(id) do
-      one(query(pointer_id: id)) |> Arrows.ok_or(:not_found)
+      one(query(pointer_id: id)) |> Arrows.ok(default_error: :not_found)
     else
       debug(id, "Expected a valid UID pointer ID, trying as UUID AP object ID instead")
       get(uuid: id)
@@ -159,13 +160,13 @@ defmodule ActivityPub.Object do
   end
 
   defp get(ap_id: ap_id) when is_binary(ap_id),
-    do: one(query(ap_id: ap_id)) |> Arrows.ok_or(:not_found)
+    do: one(query(ap_id: ap_id)) |> Arrows.ok(default_error: :not_found)
 
   defp get(ap_id: ap_id), do: get(ap_id)
 
   # unused: actors are looked up by username through `ActivityPub.Actor`, which asks the adapter
   # defp get(username: username) when is_binary(username),
-  #   do: one(query(username: username)) |> Arrows.ok_or(:not_found)
+  #   do: one(query(username: username)) |> Arrows.ok(default_error: :not_found)
 
   defp get(%{data: %{"id" => ap_id}}) when is_binary(ap_id), do: get(ap_id: ap_id)
   defp get(%{"id" => ap_id}) when is_binary(ap_id), do: get(ap_id: ap_id)
@@ -174,7 +175,8 @@ defmodule ActivityPub.Object do
     get(pointer: id)
   end
 
-  defp get(filters) when is_list(filters), do: one(query(filters)) |> Arrows.ok_or(:not_found)
+  defp get(filters) when is_list(filters),
+    do: one(query(filters)) |> Arrows.ok(default_error: :not_found)
 
   defp get(nil) do
     raise "Cannot get an AP object without an ID"
@@ -433,15 +435,13 @@ defmodule ActivityPub.Object do
     end
   end
 
-  @doc """
-  Inserts a full object if it is contained in an activity.
-  """
-  defp do_insert_object(
-         activity,
-         local \\ false,
-         pointer \\ nil,
-         opts \\ []
-       )
+  # Inserts a full object if it is contained in an activity.
+  # defp do_insert_object(
+  #        activity,
+  #        local,
+  #        pointer,
+  #        opts
+  #      )
 
   defp do_insert_object(
          %{"object" => %{"type" => type} = object_data} = activity,
@@ -523,9 +523,6 @@ defmodule ActivityPub.Object do
     end
   end
 
-  # there's no object
-  defp actually_do_insert_object(activity, _local, _pointer, _), do: {:ok, activity, nil}
-
   # The row of an object carries its own value. An object that IS the activity (intransitive) has the activity's. An object inside an activity has the one judged for it (see `object_authentication/1`) or, when none was, the activity's if the object belongs to the activity's actor, else only what its arrival says.
   defp row_authentication(nil, _object_data, opts), do: elem(Safety.authentication(opts), 0)
 
@@ -568,7 +565,7 @@ defmodule ActivityPub.Object do
   # TODO: an instance's MRF policies apply to `data` only, so what is served and relayed is the author's original even when a policy rewrote it (eg. a keyword replaced, media stripped). Make it configurable for a document a policy changed: keep no original (serve and relay the filtered copy, unsigned), or keep it but relay only its id, so receivers fetch it from its origin (`Transformer.original_object/1`)
   # A received document whose own proof or LD signature held is stored as it arrived (`data_received`), so it still verifies when relayed, forwarded or served, with only what normalisation changed in `data`. An object covered only by its activity's proof has none of its own, so keeps no original: it is relayed inside its activity's.
   defp keep_received(
-         %{data: %{"id" => id} = normalised, authenticated: authenticated} = attrs,
+         %{data: %{"id" => id}, authenticated: authenticated} = attrs,
          opts
        )
        when authenticated in [:integrity_proof, :ld_signature] do
@@ -918,8 +915,12 @@ defmodule ActivityPub.Object do
   end
 
   @doc """
-  Updates a follow activity's state (for locked accounts).
+  Updates a follow activity's state (for locked accounts). An object that is no activity (an `Event` that is accepted or rejected, say) has no state to update, and is returned as it is.
   """
+  def update_state(%Object{data: data} = object, _type, _state)
+      when not (is_map_key(data, "actor") and is_map_key(data, "object")),
+      do: {:ok, object}
+
   def update_state(
         %Object{data: %{"actor" => actor, "object" => object}} = activity,
         type,
@@ -1073,12 +1074,13 @@ defmodule ActivityPub.Object do
   def get_ap_id(id) when is_binary(id), do: id
   def get_ap_id(_), do: nil
 
-  defp get_ap_ids(ids) do
-    ids
-    |> List.wrap()
-    |> Enum.reject(&is_nil/1)
-    |> Enum.map(&get_ap_id/1)
-  end
+  # TODO: unused, its only callers are the commented-out `maybe_put` lines further down (addressing fields)
+  # defp get_ap_ids(ids) do
+  #   ids
+  #   |> List.wrap()
+  #   |> Enum.reject(&is_nil/1)
+  #   |> Enum.map(&get_ap_id/1)
+  # end
 
   def actor_from_data(%{"actor" => actor}) when not is_nil(actor) and actor != [],
     do: actor_from_data(actor)
@@ -1369,6 +1371,8 @@ defmodule ActivityPub.Object do
     |> do_list_page(page, opts)
   end
 
+  def get_inbox_for_actor(_, _page, _opts), do: []
+
   defp inbox_query(ap_id, opts) do
     from(object in Object,
       where: object.is_object != true,
@@ -1379,8 +1383,6 @@ defmodule ActivityPub.Object do
     |> maybe_filter_types(opts[:activity_types], opts[:object_types])
     |> maybe_published_filter(opts)
   end
-
-  def get_inbox_for_actor(_, _page, _opts), do: []
 
   @doc """
   An actor's `mls:messages` collection (per the MLS-over-ActivityPub spec): their inbox filtered to
@@ -1462,7 +1464,7 @@ defmodule ActivityPub.Object do
   #   |> do_list_page(page)
   # end
 
-  defp do_list_page(query, page, opts \\ []) do
+  defp do_list_page(query, page, opts) do
     # a caller can ask for a bigger page: a GROUP outbox is served as one capped collection with its items inline, because Lemmy reads those and never follows pages (see `ObjectView`)
     limit = opts[:limit] || 10
     offset = (page - 1) * limit
@@ -1710,6 +1712,18 @@ defmodule ActivityPub.Object do
 
     one(query)
   end
+
+  #### Undo-related helpers
+
+  @doc "Whether `actor` undid the activity with id `activity_id`: an `Undo` of it by them is stored. One indexed lookup, on the id of what the `Undo` is about."
+  def undone?(activity_id, actor) when is_binary(activity_id) and is_binary(actor) do
+    Queries.by_type("Undo")
+    |> Queries.by_object_id(activity_id)
+    |> Queries.by_actor(actor)
+    |> repo().exists?()
+  end
+
+  def undone?(_activity_id, _actor), do: false
 
   #### Block-related helpers
   def fetch_latest_block(%{data: %{"id" => blocker_id}}, %{

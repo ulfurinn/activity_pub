@@ -73,7 +73,7 @@ defmodule ActivityPub.Federator.Fetcher do
     end
   end
 
-  defp get_cached_or_maybe_fetch_json(id, opts \\ []) do
+  defp get_cached_or_maybe_fetch_json(id, opts) do
     case Object.get_cached(ap_id: id) do
       {:ok, %{data: data}} ->
         {:ok, data}
@@ -290,6 +290,33 @@ defmodule ActivityPub.Federator.Fetcher do
 
   def fetch_fresh_object_from_id(%{"id" => id}, opts), do: fetch_fresh_object_from_id(id, opts)
 
+  def fetch_fresh_object_from_id(id, opts) when is_binary(id) do
+    opts = opts |> Keyword.put(:triggered_by, "fetch_fresh_object_from_id")
+    base_url = ActivityPub.Web.base_url()
+
+    with true <- String.starts_with?(id, "http"),
+         false <- String.starts_with?(id, base_url),
+         {:ok, data} <- fetch_remote_object_from_id(id, opts) |> debug("fetched"),
+         {:ok, object} <-
+           store_fetched(data, Keyword.put(opts, :already_fetched, id))
+           |> debug("fetch_fresh_object_from_id -> stored") do
+      {:ok, object}
+    else
+      true ->
+        maybe_get_local(id)
+
+      {:reject, e} ->
+        error(:reject, e)
+        {:reject, e}
+
+      {:error, e} ->
+        {:error, e}
+
+      other ->
+        error(other)
+    end
+  end
+
   # What a fresh fetch got, stored. An object we already hold is replaced by the same rule as any copy that arrives again (`ActivityPub.Safety.replaces?/3`), the origin's copy being vouched for (`fetched`): so it wins unless provably older, and an identical one only changes the mark. Before this, the held copy was returned and the fetched one dropped. An actor is re-handled anyway (`cached_or_handle_incoming/2`), and an activity we hold is left as it is: it does not change.
   # deleted at its origin: deleted here too, as if its owner's `Delete` had arrived (the fetch from its origin vouches for it), so the adapter removes what it made of it
   defp store_fetched(%{"id" => id, "type" => "Tombstone"} = data, opts) when is_binary(id) do
@@ -346,33 +373,6 @@ defmodule ActivityPub.Federator.Fetcher do
   end
 
   defp keep_stored_edit_history(incoming, _stored_data), do: incoming
-
-  def fetch_fresh_object_from_id(id, opts) when is_binary(id) do
-    opts = opts |> Keyword.put(:triggered_by, "fetch_fresh_object_from_id")
-    base_url = ActivityPub.Web.base_url()
-
-    with true <- String.starts_with?(id, "http"),
-         false <- String.starts_with?(id, base_url),
-         {:ok, data} <- fetch_remote_object_from_id(id, opts) |> debug("fetched"),
-         {:ok, object} <-
-           store_fetched(data, Keyword.put(opts, :already_fetched, id))
-           |> debug("fetch_fresh_object_from_id -> stored") do
-      {:ok, object}
-    else
-      true ->
-        maybe_get_local(id)
-
-      {:reject, e} ->
-        error(:reject, e)
-        {:reject, e}
-
-      {:error, e} ->
-        {:error, e}
-
-      other ->
-        error(other)
-    end
-  end
 
   defp maybe_get_local(id) when is_binary(id) do
     warn(id, "seems we're trying to fetch a local object...")
@@ -959,7 +959,7 @@ defmodule ActivityPub.Federator.Fetcher do
                 error(e, "Could not fallback to finding the object in (headers nor) HTML")
 
                 if options[:return_html_as_fallback] do
-                  {:ok, %{status: status || 200, body: data}}
+                  {:ok, %{status: status || 200, body: data, headers: headers}}
                 else
                   error(json_error, "Invalid ActivityPub JSON")
                 end
@@ -997,7 +997,7 @@ defmodule ActivityPub.Federator.Fetcher do
         # cache_fetch_error(id)
         error(e)
 
-      {:ok, %{status: code} = ret} ->
+      {:ok, %{status: _code} = ret} ->
         cache_fetch_error(id)
         error(ret, "ActivityPub remote replied with unexpected HTTP code")
         {:error, maybe_error_body(ret) || :network_error}
@@ -1296,7 +1296,7 @@ defmodule ActivityPub.Federator.Fetcher do
   def context_opener(context) when is_binary(context), do: Process.get({:context_opener, context})
   def context_opener(_), do: nil
 
-  defp fetch_page(page_id, items \\ [], opts \\ []) do
+  defp fetch_page(page_id, items, opts) do
     # `max_items` is for a caller that needs the whole collection (a group's members), which the configured cap is too low for
     max = opts[:max_items] || Config.get([:activity_pub, :max_collection_objects], 10)
 
@@ -1362,7 +1362,7 @@ defmodule ActivityPub.Federator.Fetcher do
     []
   end
 
-  defp objects_from_collection(page, opts \\ [])
+  # defp objects_from_collection(page, opts)
 
   # a page that couldn't be fetched/resolved (e.g. a Question's `replies.first` that a peer doesn't
   # serve) yields nil — treat as an empty collection rather than crashing downstream
@@ -1439,7 +1439,7 @@ defmodule ActivityPub.Federator.Fetcher do
     []
   end
 
-  defp maybe_next_page(page, items, opts \\ [])
+  # defp maybe_next_page(page, items, opts)
 
   defp maybe_next_page(%{"next" => page_id}, items, opts) when is_binary(page_id) do
     depth = opts[:page_depth] || 0
@@ -1475,7 +1475,7 @@ defmodule ActivityPub.Federator.Fetcher do
 
     if is_number(distance) and is_number(max_distance) and max_distance >= 0 do
       # Default depth is 0 (an object has zero distance from itself in its thread)
-      (distance || 0) <= max_distance
+      distance <= max_distance
     else
       true
     end

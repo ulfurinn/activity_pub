@@ -95,6 +95,32 @@ defmodule ActivityPub.Federator.Transformer do
      |> maybe_add_json_ld_header(:object, opts)}
   end
 
+  def prepare_outgoing(%{"object" => _object} = data, opts) do
+    {:ok, prepare_outgoing_with_object(data, opts)}
+  end
+
+  # hack for mastodon accept and reject type activity formats
+  def prepare_outgoing(%{"type" => type} = data, opts) do
+    data =
+      data
+      |> maybe_add_json_ld_header(type || :object, opts)
+
+    # |> Map.delete("bto")
+    # |> Map.delete("bcc")
+
+    {:ok, data}
+  end
+
+  def prepare_outgoing(%Object{object: %Object{} = object} = activity, opts) do
+    activity.data
+    |> Map.put("object", prepare_outgoing_object(object))
+    |> prepare_outgoing(opts)
+  end
+
+  def prepare_outgoing(%Object{} = activity, opts) do
+    prepare_outgoing(activity.data, opts)
+  end
+
   @doc """
   The FEP-1b12 serialisation of a group's `Announce`, or nil when there is none to build.
 
@@ -194,16 +220,15 @@ defmodule ActivityPub.Federator.Transformer do
          %Object{data: %{"id" => id}, data_received: %{"id" => id}} = stored
        ) do
     case Object.received_document(stored) do
-      %{} = received -> Map.put(prepared, "object", received)
-      nil -> prepared
+      %{} = received ->
+        Map.put(prepared, "object", received)
+
+        # TODO: `stored` is matched above with a `data_received` map, and `Object.received_document/1` returns a map for any such row, so it never returns nil here
+        # nil -> prepared
     end
   end
 
   defp with_received_create(prepared, _stored), do: prepared
-
-  def prepare_outgoing(%{"object" => _object} = data, opts) do
-    {:ok, prepare_outgoing_with_object(data, opts)}
-  end
 
   # the activity with its `object` normalised (an id becomes the stored object), and the JSON-LD header of the object's type
   defp prepare_outgoing_with_object(%{"object" => object} = data, opts) do
@@ -225,28 +250,6 @@ defmodule ActivityPub.Federator.Transformer do
     |> Enum.any?(fn ap_id ->
       match?({:ok, %{data: %{"type" => "Group"}}}, Actor.get_cached(ap_id: ap_id))
     end)
-  end
-
-  # hack for mastodon accept and reject type activity formats
-  def prepare_outgoing(%{"type" => type} = data, opts) do
-    data =
-      data
-      |> maybe_add_json_ld_header(type || :object, opts)
-
-    # |> Map.delete("bto")
-    # |> Map.delete("bcc")
-
-    {:ok, data}
-  end
-
-  def prepare_outgoing(%Object{object: %Object{} = object} = activity, opts) do
-    activity.data
-    |> Map.put("object", prepare_outgoing_object(object))
-    |> prepare_outgoing(opts)
-  end
-
-  def prepare_outgoing(%Object{} = activity, opts) do
-    prepare_outgoing(activity.data, opts)
   end
 
   defp maybe_type(%{"type" => type}) when is_binary(type) do
@@ -282,10 +285,6 @@ defmodule ActivityPub.Federator.Transformer do
     # |> debug
   end
 
-  #  TODO: can we do this only for outgoing objects that are being sent to Mastodon instances?
-  defp rewrite_answer_to_note(%{"type" => "Answer"} = data), do: Map.put(data, "type", "Note")
-  defp rewrite_answer_to_note(data), do: data
-
   defp prepare_outgoing_object(object) do
     case Object.normalize(object, false) do
       %Object{} = object ->
@@ -308,6 +307,10 @@ defmodule ActivityPub.Federator.Transformer do
         end
     end
   end
+
+  #  TODO: can we do this only for outgoing objects that are being sent to Mastodon instances?
+  defp rewrite_answer_to_note(%{"type" => "Answer"} = data), do: Map.put(data, "type", "Note")
+  defp rewrite_answer_to_note(data), do: data
 
   # Helper function to invalidate cache of the object being replied to
   def maybe_invalidate_reply_to_cache(%{"inReplyTo" => in_reply_to})
@@ -412,7 +415,7 @@ defmodule ActivityPub.Federator.Transformer do
   end
 
   defp recipient_is_from_instance?(bto, host, target_actor_ids) when is_binary(bto) do
-    bto in (target_actor_ids || []) or ActivityPub.Utils.authority(bto || "") == host
+    bto in (target_actor_ids || []) or ActivityPub.Utils.authority(bto) == host
   end
 
   defp recipient_is_from_instance?(%{"id" => bto}, host, target_actor_ids) when is_binary(bto) do
@@ -1322,7 +1325,7 @@ defmodule ActivityPub.Federator.Transformer do
         opts
       )
       when type in ["Create", "Like", "Announce", "Lock", "Delete"] do
-    info(length(inner_activities), "Handle incoming batched announce of activities")
+    info(fn -> length(inner_activities) end, "Handle incoming batched announce of activities")
     handle_each_object(data, inner_activities, opts)
   end
 
@@ -1681,7 +1684,7 @@ defmodule ActivityPub.Federator.Transformer do
 
   # The `Create` we hold for this object, if any. A `Create` held with the object's id only (one whose embedded object was not stored from that delivery) is no `Create` of this object while we hold no copy of it: the copy that arrives now (fetched from its origin) gets a `Create` of its own and is stored.
   # Except that the very `Create` arriving again (same activity id, eg. the one we make for a document we fetch, which has the same id every time) is that `Create`, whether or not its object has a row of its own: storing it again would only collide with it.
-  defp stored_create_of(object, activity_id \\ nil)
+  # defp stored_create_of(object, activity_id)
 
   defp stored_create_of(%{"id" => id} = object, activity_id) when is_binary(id) do
     with %Object{data: stored_data} = stored <- Object.get_activity_for_object_ap_id(object) do
@@ -1773,14 +1776,33 @@ defmodule ActivityPub.Federator.Transformer do
     end
   end
 
+  # An `Accept` or `Reject` of an `Event` answers the event (going, or not going, as Friendica says it), not a `Follow` of ours: stored as the activity it is and handed to the adapter, which decides whether the event is one that takes answers
   def handle_incoming(
-        %{
-          "type" => "Accept" = type,
-          "object" => follow_object,
-          "actor" => _actor
-        } = data,
+        %{"type" => type, "object" => object, "actor" => _actor} = data,
         opts
-      ) do
+      )
+      when type in ["Accept", "Reject"] do
+    if event?(object),
+      do: maybe_handle_other_activity(data, opts),
+      else: handle_answer_to_follow(data, opts)
+  end
+
+  # an event we hold, named by its id or given inline
+  defp event?(%{"type" => type}), do: "Event" in List.wrap(type)
+
+  defp event?(id) when is_binary(id),
+    do: match?({:ok, %Object{data: %{"type" => "Event"}}}, Object.get_cached(ap_id: id))
+
+  defp event?(_), do: false
+
+  defp handle_answer_to_follow(
+         %{
+           "type" => "Accept" = type,
+           "object" => follow_object,
+           "actor" => _actor
+         } = data,
+         opts
+       ) do
     debug("Handle incoming Accept")
 
     with followed_actor <- Object.actor_from_data(data) |> debug("followed_actor"),
@@ -1820,14 +1842,14 @@ defmodule ActivityPub.Federator.Transformer do
     end
   end
 
-  def handle_incoming(
-        %{
-          "type" => "Reject" = type,
-          "object" => follow_object,
-          "actor" => _actor
-        } = data,
-        opts
-      ) do
+  defp handle_answer_to_follow(
+         %{
+           "type" => "Reject" = type,
+           "object" => follow_object,
+           "actor" => _actor
+         } = data,
+         opts
+       ) do
     debug("Handle incoming Reject")
 
     with followed_actor <- Object.actor_from_data(data) |> debug("followed_actor"),
@@ -2122,12 +2144,15 @@ defmodule ActivityPub.Federator.Transformer do
         # the origin signed it, so the relay could not have altered or invented it
         {:ok, inner_activity, mark}
 
-      :invalid ->
+      {:invalid, reason} ->
         # A broken signature is evidence against the relayed BYTES, so they are never stored, whatever the trust mode says. But refusing outright also throws away a post the origin is happy to serve, and a relay that reserialised the document is a likelier cause than an attack: our own normalising ingest would do exactly that if we forwarded. So ask the origin, and refuse only if it cannot answer.
         # Mastodon reaches the same place from the other direction: it discards a failed signature and lets its `Announce` handling re-fetch the object by id.
-        refetch_instead_of_relayed(inner_activity, opts)
+        refetch_instead_of_relayed(inner_activity, reason, opts)
 
-      :none ->
+      {:none, reason} ->
+        # most relayed activities carry no signature (Lemmy, PieFed, NodeBB), so this is no news
+        debug(reason, "relayed activity handled as unsigned")
+
         # nothing vouches for the relayed copy, so it has to at least be one its actor's origin could have made: a copy naming an id on another host than its actor's (or its object's owner's) is forged, whoever relays it
         with :ok <- check_relayed_origin(inner_activity) do
           maybe_refetch_relayed_activity(inner_activity, opts)
@@ -2154,8 +2179,18 @@ defmodule ActivityPub.Federator.Transformer do
   # An object integrity proof (FEP-8b32) first, then a legacy LD signature. Either one means the origin made this, so the relay could not have altered or invented it; and, unlike a refetch, it still works for what the origin no longer has (a deletion).
   defp relayed_authenticity(activity, opts) do
     case proof_check(activity, opts) do
-      :none -> signature_check(activity)
-      checked -> checked
+      # none to go by, so on to the LD signature
+      {:none, proof_reason} ->
+        case signature_check(activity) do
+          {:none, signature_reason} ->
+            {:none, [proof: proof_reason, signature: signature_reason]}
+
+          checked ->
+            checked
+        end
+
+      checked ->
+        checked
     end
   end
 
@@ -2163,8 +2198,9 @@ defmodule ActivityPub.Federator.Transformer do
   defp proof_check(activity, opts) do
     case ActivityPub.Safety.IntegrityProofs.check(activity, relayed_by: opts[:relayed_by]) do
       {:valid, controller} -> {:valid, {:integrity_proof, controller}}
-      {:invalid, _reason} -> :invalid
-      _unverifiable_or_none -> :none
+      {:invalid, reason} -> {:invalid, reason}
+      {:unverifiable, reason} -> {:none, reason}
+      {:none, _no_proof} = none -> none
     end
   end
 
@@ -2174,30 +2210,37 @@ defmodule ActivityPub.Federator.Transformer do
         # a valid signature from SOMEONE only authenticates this activity if that someone is its actor
         if ActivityPub.Safety.Containment.contain_origin(creator, activity),
           do: {:valid, {:ld_signature, creator}},
-          else: :invalid
+          else: {:invalid, :signer_not_actor}
+
+      # the signature holds for part of it only, and the activity is acted on as it is: as if unsigned, but not as broken, as nothing it covers was changed
+      {:error, :partially_unsigned} ->
+        {:none, :partially_unsigned}
 
       {:error, :no_signature} ->
-        :none
+        {:none, :no_signature}
 
-      _ ->
-        :invalid
+      e ->
+        {:invalid, e}
     end
   end
 
   # Only the origin's own copy will do, so unlike `maybe_refetch_relayed_activity/2` this refuses when the fetch fails rather than falling back to the relayed bytes. Fetching goes through `Containment`, so what comes back is the object's host speaking for itself.
-  defp refetch_instead_of_relayed(inner_activity, opts) do
+  defp refetch_instead_of_relayed(inner_activity, invalid_because, opts) do
     object_id = Object.get_ap_id(inner_activity["object"])
 
     case Fetcher.fetch_fresh_object_from_id(object_id, opts) do
       {:ok, %{data: authentic}} ->
-        debug(object_id, "replaced a relayed copy carrying a bad signature with the origin's own")
+        info(
+          invalid_because,
+          "replaced a relayed copy whose signature does not hold with the origin's own: #{object_id}"
+        )
 
         {:ok, Map.put(inner_activity, "object", authentic), fetched_from_origin(inner_activity)}
 
       cannot_fetch ->
         error(
           cannot_fetch,
-          "relayed activity has an invalid signature, and its origin would not give us a copy to use instead: #{object_id}"
+          "relayed activity's signature does not hold (#{inspect(invalid_because)}), and its origin would not give us a copy to use instead: #{object_id}"
         )
     end
   end
@@ -2368,7 +2411,7 @@ defmodule ActivityPub.Federator.Transformer do
           "type" => "Update",
           "object" => %{"type" => type, "id" => update_actor_id} = update_actor_data,
           "actor" => actor_id
-        } = data,
+        },
         opts
       )
       when is_in(type, :supported_actor_types) and actor_id == update_actor_id do
@@ -2756,7 +2799,7 @@ defmodule ActivityPub.Federator.Transformer do
           "type" => "Undo",
           "object" => %{"type" => "Delete", "object" => deleted}
         } = _data,
-        opts
+        _opts
       ) do
     info("Handle incoming undo of a deletion")
 
@@ -2986,7 +3029,7 @@ defmodule ActivityPub.Federator.Transformer do
       if length(objects) > max_items,
         do:
           warn(
-            length(objects) - max_items,
+            fn -> length(objects) - max_items end,
             "a batched activity with more objects than are taken of a collection, dropping the rest"
           )
 
@@ -3185,7 +3228,8 @@ defmodule ActivityPub.Federator.Transformer do
       Adapter.call_or(:can_delete?, [opts[:current_actor] || actor, object], false)
   end
 
-  defp can_delete?(_, _, _), do: false
+  # TODO: shadowed by the clause above, which matches the same args
+  # defp can_delete?(_, _, _), do: false
 
   # FEP-fe34, ownership transfer: a delivered `Update` may change who an object belongs to only when it was authenticated as the current owner and the new owner is on the same origin. Anything else keeps the object where it is.
   defp check_owner_change(%Object{data: stored}, updated, opts) do
@@ -3223,7 +3267,8 @@ defmodule ActivityPub.Federator.Transformer do
       Adapter.call_or(:can_update?, [actor, object], false) |> debug("can_update? via adapter")
   end
 
-  defp can_update?(_, _, _), do: false
+  # TODO: shadowed by the clause above, which matches the same args
+  # defp can_update?(_, _, _), do: false
 
   # Shared helper: check if actor owns the object
   defp actor_owns_object?(%Object{data: obj_data}, actor), do: actor_owns_object?(obj_data, actor)

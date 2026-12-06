@@ -4,12 +4,44 @@ defmodule ActivityPub.Federator.Worker do
   import Untangle
   alias ActivityPub.Config
 
+  @doc "Does the job's work. The `perform/1` that `use` defines calls it, and snoozes the job when the work is rate limited."
+  @callback perform_job(Oban.Job.t()) :: Oban.Worker.result()
+
   def worker_args(queue) do
     case Config.get([:oban_queues, :retries, queue], 3) do
       nil -> []
       max_attempts -> [max_attempts: max_attempts]
     end
   end
+
+  @doc """
+  Adds a note to the job's `meta["notes"]`, which Federation Status shows with the job whatever its state: something an admin may want to look at though the job went on, e.g. an activity accepted with a signature over part of it only. Kept as `"kind: what"`, `what` inspected unless it is a string.
+
+  One UPDATE of the job's row. Does nothing without a job row (Oban's inline test mode, or a caller with no job).
+  """
+  def note(%Oban.Job{id: id}, kind, what) when is_integer(id) do
+    import Ecto.Query, only: [from: 2]
+
+    text = "#{kind}: #{if is_binary(what), do: what, else: inspect(what)}"
+
+    from(j in Oban.Job,
+      where: j.id == ^id,
+      update: [
+        set: [
+          meta:
+            fragment(
+              "jsonb_set(?, '{notes}', coalesce(? -> 'notes', '[]'::jsonb) || to_jsonb(?::text))",
+              j.meta,
+              j.meta,
+              ^text
+            )
+        ]
+      ]
+    )
+    |> ActivityPub.Utils.repo().update_all([])
+  end
+
+  def note(_no_job, _kind, _what), do: :ok
 
   defmacro __using__(opts) do
     caller_module = __CALLER__.module
@@ -19,6 +51,7 @@ defmodule ActivityPub.Federator.Worker do
     quote do
       # Note: `max_attempts` is intended to be overridden in `new/2` call
       use Oban.Worker, unquote(opts)
+      @behaviour ActivityPub.Federator.Worker
       import Untangle
 
       @doc """
@@ -118,7 +151,7 @@ defmodule ActivityPub.Federator.Worker do
 
               if active_repo != configured_repo and Oban.whereis(Oban.TestInstance) != nil do
                 info(
-                  "Routing Oban job to Oban.TestInstance (active_repo: #{active_repo}, configured: #{})"
+                  "Routing Oban job to Oban.TestInstance (active_repo: #{active_repo}, configured: #{configured_repo})"
                 )
 
                 Oban.TestInstance

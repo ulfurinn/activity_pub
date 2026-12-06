@@ -199,6 +199,129 @@ defmodule ActivityPub.Safety.Signatures.SignatureFormatTest do
     end
   end
 
+  # Which algorithms a host verifies, so that we sign to it with Ed25519 or ML-DSA only when it can check them, and RSA otherwise. Learned from what it says (Accept-Signature), what it signs with (see the inbox tests), and the ML-DSA keys its actors publish.
+  describe "the algorithms a host verifies" do
+    defp unique_host(name), do: "#{name}-#{System.unique_integer([:positive])}.example.com"
+
+    test "an unknown host has none" do
+      assert SignaturesAdapter.get_signature_algs(unique_host("algs-none")) == []
+    end
+
+    test "from the alg parameters of an Accept-Signature response, each member's" do
+      host = unique_host("accept-alg")
+
+      SignaturesAdapter.maybe_cache_accept_signature(host, [
+        {"Accept-Signature",
+         ~s[sig1=("@method" "@target-uri" "content-digest");alg="ml-dsa-44", sig2=("@method" "@target-uri");alg="ed25519"]}
+      ])
+
+      assert SignaturesAdapter.get_signature_format(host) == :rfc9421
+      assert Enum.sort(SignaturesAdapter.get_signature_algs(host)) == ["ed25519", "ml-dsa-44"]
+    end
+
+    test "an Accept-Signature with no alg says nothing about algorithms" do
+      host = unique_host("accept-no-alg")
+
+      SignaturesAdapter.maybe_cache_accept_signature(host, [{"Accept-Signature", "sig1=()"}])
+
+      assert SignaturesAdapter.get_signature_format(host) == :rfc9421
+      assert SignaturesAdapter.get_signature_algs(host) == []
+    end
+
+    test "an alg we don't sign with is not kept" do
+      host = unique_host("accept-other-alg")
+
+      SignaturesAdapter.maybe_cache_accept_signature(host, [
+        {"Accept-Signature", ~s[sig1=("@method");alg="hmac-sha256"]}
+      ])
+
+      assert SignaturesAdapter.get_signature_algs(host) == []
+    end
+
+    test "learning more adds to what is known" do
+      host = unique_host("accept-adds")
+
+      SignaturesAdapter.maybe_cache_accept_signature(host, [
+        {"Accept-Signature", ~s[sig1=("@method");alg="ed25519"]}
+      ])
+
+      SignaturesAdapter.maybe_cache_accept_signature(host, [
+        {"Accept-Signature", ~s[sig1=("@method");alg="ml-dsa-65"]}
+      ])
+
+      assert Enum.sort(SignaturesAdapter.get_signature_algs(host)) == ["ed25519", "ml-dsa-65"]
+    end
+
+    # An ML-DSA Multikey is published for HTTP signatures (Pixelfed's are), but an Ed25519 one is also published for object integrity proofs (FEP-8b32) by servers that don't verify Ed25519 HTTP signatures, Bonfire before ML-DSA support among them: signing to those with Ed25519 gets a 401
+    test "ML-DSA levels from the Multikeys an actor of the host publishes, when we fetch it, but not Ed25519" do
+      host = unique_host("multikey-actor")
+      actor_id = "https://#{host}/users/alice"
+
+      assert SignaturesAdapter.get_signature_algs(host) == []
+
+      fetch_actor_publishing!(actor_id, [
+        ed25519_multikey(actor_id),
+        multikey(actor_id, "#ml-dsa-65-key", 0x1211, :binary.copy(<<6>>, 1952), :base64url),
+        # a key the actor says someone else controls, which says nothing about what this host verifies
+        multikey(actor_id, "#other", 0x1212, :binary.copy(<<8>>, 2592), :base58btc)
+        |> Map.put("controller", "https://elsewhere.example/x")
+      ])
+
+      assert SignaturesAdapter.get_signature_algs(host) == ["ml-dsa-65"]
+    end
+
+    test "a host whose actors publish only an Ed25519 Multikey, as Bonfire before ML-DSA support does, is signed to with RSA" do
+      host = unique_host("ed25519-only-actor")
+      actor_id = "https://#{host}/pub/person/alice"
+
+      fetch_actor_publishing!(actor_id, [ed25519_multikey(actor_id)])
+
+      # nil = RSA, which every RFC 9421 verifier takes
+      assert SignaturesAdapter.choose_signature_alg(host, "ml-dsa-44") == nil
+    end
+
+    defp multikey(actor_id, fragment, code, raw, encoding) do
+      %{
+        "id" => actor_id <> fragment,
+        "type" => "Multikey",
+        "controller" => actor_id,
+        "publicKeyMultibase" =>
+          ActivityPub.Safety.Multibase.encode(
+            ActivityPub.Safety.Multibase.encode_varint(code) <> raw,
+            encoding
+          )
+      }
+    end
+
+    defp ed25519_multikey(actor_id) do
+      {ed_public, _} = :crypto.generate_key(:eddsa, :ed25519)
+      multikey(actor_id, "#ed25519-key", 0xED, ed_public, :base58btc)
+    end
+
+    # fetches, through the real path, a remote actor that publishes `assertion_methods`
+    defp fetch_actor_publishing!(actor_id, assertion_methods) do
+      actor = %{
+        "@context" => "https://www.w3.org/ns/activitystreams",
+        "id" => actor_id,
+        "type" => "Person",
+        "preferredUsername" => "alice",
+        "inbox" => actor_id <> "/inbox",
+        "outbox" => actor_id <> "/outbox",
+        "assertionMethod" => assertion_methods
+      }
+
+      mock(fn
+        %{method: :get, url: ^actor_id} ->
+          json(actor, headers: [{"content-type", "application/activity+json"}])
+
+        env ->
+          apply(ActivityPub.Test.HttpRequestMock, :request, [env])
+      end)
+
+      {:ok, _} = ActivityPub.Actor.get_cached_or_fetch(ap_id: actor_id)
+    end
+  end
+
   describe "full determination chain" do
     test "cache miss → FEP-844e miss → stored service actor hit" do
       host = "chain-#{System.unique_integer([:positive])}.example.com"

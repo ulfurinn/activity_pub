@@ -516,5 +516,7 @@ defmodule ActivityPub.TestAdapter do
 
   def get_locale(), do: "en"
 
+  def activity_exists?(_type, _actor_ap_id, _object), do: false
+
   def base_url(), do: ActivityPub.Web.Endpoint.url()
 end

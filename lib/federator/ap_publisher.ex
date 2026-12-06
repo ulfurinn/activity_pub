@@ -17,9 +17,6 @@ defmodule ActivityPub.Federator.APPublisher do
 
   @behaviour ActivityPub.Federator.Publisher
 
-  # delivered to their addressees only, never fanned out to the actor's followers
-  @addressed_only_types ["Accept", "Reject", "Follow", "Like"]
-
   # handle all types
   def is_representable?(_activity), do: true
 
@@ -296,7 +293,7 @@ defmodule ActivityPub.Federator.APPublisher do
   end
 
   defp publish_one_rfc9421(params, actor, uri, json) do
-    content_digest = "sha-256=:" <> Base.encode64(:crypto.hash(:sha256, json)) <> ":"
+    content_digest = HTTPSignatures.ContentDigest.build(json)
 
     # Provide sub-components so resolve_component("@target-uri") can reconstruct the full URI
     headers = %{
@@ -310,7 +307,13 @@ defmodule ActivityPub.Federator.APPublisher do
     with {:ok, {sig_input, sig}} <-
            ActivityPub.Safety.Keys.sign(actor, headers,
              format: :rfc9421,
-             components: ["@method", "@target-uri", "content-digest"]
+             components: ["@method", "@target-uri", "content-digest"],
+             # Ed25519 or ML-DSA for a host known to verify it, else RSA (nil)
+             alg:
+               ActivityPub.Safety.HTTP.Signatures.choose_signature_alg(
+                 ActivityPub.Utils.authority(uri),
+                 ActivityPub.Safety.Keys.mldsa_level()
+               )
            ) do
       debug(sig_input, "RFC 9421 outgoing signature-input")
       debug(headers, "RFC 9421 outgoing headers/components")
@@ -499,7 +502,7 @@ defmodule ActivityPub.Federator.APPublisher do
     followers =
       cond do
         # Accept/Reject, a Follow, a Like, and the Undo of either, are for the one actor they address. Neither is public, so without this they reach the fallback below, which sends to every follower allowed to see the object: all of them, for a public post
-        is_in(activity_data["type"], @addressed_only_types) or
+        activity_data["type"] in ActivityPub.Config.addressed_only_activity_types() or
           undo_of_addressed_only?(activity_data) or group_ban?(activity_data) or
           group_removal?(activity_data) or named_report?(activity_data) ->
           []
@@ -537,7 +540,7 @@ defmodule ActivityPub.Federator.APPublisher do
 
   # `make_unfollow_data/4` and `make_unlike_data/3` embed the activity they retract
   defp undo_of_addressed_only?(%{"type" => "Undo", "object" => %{"type" => type}}),
-    do: type in @addressed_only_types
+    do: type in ActivityPub.Config.addressed_only_activity_types()
 
   defp undo_of_addressed_only?(_), do: false
 
@@ -628,7 +631,6 @@ defmodule ActivityPub.Federator.APPublisher do
   end
 
   defp addressed_recipients(data) do
-    public_uris = ActivityPub.Config.public_uris()
 
     [
       Map.get(data, "to", nil),
