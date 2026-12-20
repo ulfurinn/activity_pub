@@ -850,11 +850,6 @@ defmodule ActivityPub.Actor do
     Cachex.del(:ap_actor_cache, Utils.ap_cache_key(:id, actor.id))
     Cachex.del(:ap_actor_cache, Utils.ap_cache_key(:ap_id, actor.ap_id))
 
-    Cachex.del(
-      :ap_actor_cache,
-      Utils.ap_cache_key(:pointer, actor.pointer_id || Map.get(actor.pointer || %{}, :id))
-    )
-
     Cachex.del(:ap_actor_cache, Utils.ap_cache_key(:username, actor.username))
 
     Cachex.del(:ap_actor_cache, Utils.ap_cache_key(:json, actor.id))
@@ -862,6 +857,7 @@ defmodule ActivityPub.Actor do
     Cachex.del(:ap_actor_cache, Utils.ap_cache_key(:json, actor.username))
 
     if pointer_id = actor.pointer_id || Map.get(actor.pointer || %{}, :id) do
+      Cachex.del(:ap_actor_cache, Utils.ap_cache_key(:pointer, pointer_id))
       Cachex.del(:ap_actor_cache, Utils.ap_cache_key(:json, pointer_id))
     end
 

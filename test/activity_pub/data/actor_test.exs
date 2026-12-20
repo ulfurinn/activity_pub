@@ -44,6 +44,19 @@ defmodule ActivityPub.ActorTest do
     assert {:error, _} = Actor.get_cached_or_fetch(ap_id: "https://fedi.local/userisgone502")
   end
 
+  test "invalidate_cache/1 of an actor the host has no record of (no pointer)" do
+    actor = insert(:actor)
+    {:ok, cached} = Actor.get_cached(ap_id: actor.data["id"])
+    cached = %{cached | pointer_id: nil, pointer: nil}
+    {:ok, _} = Actor.set_cache(cached)
+
+    key = ActivityPub.Utils.ap_cache_key(:ap_id, cached.ap_id)
+    assert {:ok, %Actor{}} = Cachex.get(:ap_actor_cache, key)
+
+    assert :ok = Actor.invalidate_cache(cached)
+    assert {:ok, nil} = Cachex.get(:ap_actor_cache, key)
+  end
+
   test "followers/1" do
     actor_1 = local_actor()
     actor_2 = local_actor()
