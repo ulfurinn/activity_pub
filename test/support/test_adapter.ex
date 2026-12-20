@@ -151,7 +151,7 @@ defmodule ActivityPub.TestAdapter do
   end
 
   @doc """
-  Keeps the follow graph and blocks, as a host app would: a remote actor's `Follow` of one of ours is recorded and accepted at once, unless ours approves followers by hand (`manuallyApprovesFollowers`, see `Factory.local_actor/1`'s `request_before_follow`), and rejected if ours blocks them; an `Accept` records a follow, and a `Reject` or the `Undo` of a `Follow` forgets it. A `Block` is recorded, and its `Undo` forgotten. A `Flag` is taken only if it names something of ours. Anything else is accepted.
+  Keeps the follow graph and blocks, as a host app would: a remote actor's `Follow` of one of ours is recorded and accepted at once, unless ours approves followers by hand (`manuallyApprovesFollowers`, see `Factory.local_actor/1`'s `request_before_follow`), and rejected if ours blocks them; an `Accept` records a follow, and a `Reject` or the `Undo` of a `Follow` forgets it (an `Undo` sent to us of a follow we don't have is refused). A `Block` is recorded, and its `Undo` forgotten. A `Flag` is taken only if it names something of ours. Anything else is accepted.
 
   What it takes is linked to a record "on the host" (a `pointer_id`, see `link_to_host/1`), as a host app links what it stores, since the library takes an object without one as never handed over.
   """
@@ -210,14 +210,34 @@ defmodule ActivityPub.TestAdapter do
     {:ok, nil}
   end
 
-  defp handle(%Object{data: %{"type" => type, "object" => object}})
-       when type in ["Reject", "Undo"] do
+  defp handle(%Object{data: %{"type" => "Undo", "actor" => actor, "object" => object}} = undo) do
+    case data_of(object) do
+      # a `Follow` the library holds no row for comes as the `Undo` embeds it, which may leave out its actor
+      %{"type" => "Follow", "object" => followed} = follow ->
+        follower = follow["actor"] || actor
+        followed = Object.get_ap_id(followed)
+
+        # one sent to us may be of a follow we don't have, or no longer have; our own may be of a request still waiting
+        if undo.local or following?(follower, followed) do
+          unfollow(follower, followed)
+          {:ok, nil}
+        else
+          {:error, "Cannot unfollow because not following"}
+        end
+
+      %{"type" => "Block", "actor" => blocker, "object" => blocked} ->
+        unblock(blocker, Object.get_ap_id(blocked))
+        {:ok, nil}
+
+      _ ->
+        {:ok, nil}
+    end
+  end
+
+  defp handle(%Object{data: %{"type" => "Reject", "object" => object}}) do
     case data_of(object) do
       %{"type" => "Follow", "actor" => follower, "object" => followed} ->
         unfollow(follower, Object.get_ap_id(followed))
-
-      %{"type" => "Block", "actor" => blocker, "object" => blocked} when type == "Undo" ->
-        unblock(blocker, Object.get_ap_id(blocked))
 
       _ ->
         nil
@@ -402,9 +422,10 @@ defmodule ActivityPub.TestAdapter do
     end
   end
 
+  # only looks: an actor we have no row for follows nobody and has no followers, so none is made
   def following?(follower, followee) do
-    with {:ok, follower_id} <- pointer_id(follower),
-         %LocalActor{followers: followers} <- row_for(followee) do
+    with %LocalActor{id: follower_id} <- stored_row(follower),
+         %LocalActor{followers: followers} <- stored_row(followee) do
       follower_id in followers
     else
       _ -> false
@@ -469,17 +490,17 @@ defmodule ActivityPub.TestAdapter do
   end
 
   # our row for an actor as stored now (the struct given may be older than the last follow), made for a remote actor we don't have one for yet
-  defp row_for(%{user: %LocalActor{id: id}}), do: LocalActor.get(id: id)
-  defp row_for(%LocalActor{id: id}), do: LocalActor.get(id: id)
+  defp row_for(%{user: %LocalActor{}} = actor), do: stored_row(actor)
+  defp row_for(%LocalActor{} = actor), do: stored_row(actor)
 
   defp row_for(actor) do
-    ap_id = Utils.ap_id(actor)
-
-    case is_binary(ap_id) && LocalActor.get(ap_id: ap_id) do
+    case stored_row(actor) do
       %LocalActor{} = row ->
         row
 
       _ ->
+        ap_id = Utils.ap_id(actor)
+
         with true <- is_binary(ap_id),
              {:ok, %Actor{local: false} = remote} <- Actor.get_cached(ap_id: ap_id),
              {:ok, row} <- maybe_create_remote_actor(remote) do
@@ -488,6 +509,16 @@ defmodule ActivityPub.TestAdapter do
         else
           _ -> nil
         end
+    end
+  end
+
+  defp stored_row(%{user: %LocalActor{id: id}}), do: LocalActor.get(id: id)
+  defp stored_row(%LocalActor{id: id}), do: LocalActor.get(id: id)
+
+  defp stored_row(actor) do
+    case Utils.ap_id(actor) do
+      ap_id when is_binary(ap_id) -> LocalActor.get(ap_id: ap_id)
+      _ -> nil
     end
   end
 
