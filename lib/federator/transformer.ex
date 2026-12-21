@@ -3328,7 +3328,10 @@ defmodule ActivityPub.Federator.Transformer do
          #  {:actor, false} <- {:actor, Actor.actor?(cached_object) || Actor.actor?(object)},
          {:ok, verified_data} <-
            confirm_deletion(object, cached_object, data, opts) |> debug("re-fetched"),
-         verified_object <- Object.normalize(verified_data || object, false) |> debug("normied"),
+         # the copy we hold, read before `confirm_deletion/4`: when the origin answers 404 or 410, that fetch caches its error over it (`Fetcher.cache_fetch_error/1`), so looking it up again finds nothing
+         verified_object <-
+           Object.normalize(verified_data || cached_object || object, false)
+           |> debug("normied"),
          {:actor, false, _} <-
            {:actor, Actor.actor?(verified_object) || Actor.actor?(verified_data), verified_data},
          {:ok, activity} <-

@@ -18,6 +18,10 @@ defmodule ActivityPub.Federator.Transformer.UserDeleteHandlingTest do
       %{url: "https://mastodon.local/users/deleted"} ->
         %Tesla.Env{status: 404, body: ""}
 
+      # what Mastodon serves for a deleted account
+      %{url: "https://mastodon.local/users/gone"} ->
+        %Tesla.Env{status: 410, body: ~s({"error":"Gone"})}
+
       %{url: "https://mastodon.local/users/tombstoned"} ->
         %Tesla.Env{
           status: 200,
@@ -44,6 +48,28 @@ defmodule ActivityPub.Federator.Transformer.UserDeleteHandlingTest do
     data =
       file("fixtures/mastodon/mastodon-delete-user.json")
       |> Jason.decode!()
+
+    {:ok, _} = Transformer.handle_incoming(data)
+    ObanHelpers.perform_all()
+
+    refute Object.get_cached!(ap_id: ap_id)
+  end
+
+  test "delete user works for incoming user deletes where the remote actor is 410 Gone" do
+    # as in production: the 410 is cached as a fetch error, over the copy of the actor we hold
+    Process.put(:activity_pub_enable_cache, true)
+    on_exit(fn -> ActivityPub.Utils.cache_clear() end)
+
+    actor =
+      %{data: %{"id" => ap_id}} =
+      insert(:actor, %{ap_id: "https://mastodon.local/users/gone"})
+
+    _actor = cached_or_handle(actor)
+
+    data =
+      file("fixtures/mastodon/mastodon-delete-user.json")
+      |> Jason.decode!()
+      |> Map.put("object", ap_id)
 
     {:ok, _} = Transformer.handle_incoming(data)
     ObanHelpers.perform_all()
